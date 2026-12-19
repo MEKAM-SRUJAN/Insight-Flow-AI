@@ -1,0 +1,32 @@
+services:
+  - type: web
+    name: insightflow-ai-server
+    env: node
+    rootDir: server
+    buildCommand: npm install
+    startCommand: npm start
+    envVars:
+      - key: PORT
+        value: 5000
+      - key: MONGO_URI
+        sync: false
+      - key: JWT_SECRET
+        generateValue: true
+      - key: OPENAI_API_KEY
+        sync: false
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: PYTHON_SERVICE_URL
+        fromService:
+          type: web
+          name: insightflow-ai-python
+          property: hostport
+      - key: CLIENT_URL
+        sync: false
+
+  - type: web
+    name: insightflow-ai-python
+    env: python
+    rootDir: python-service
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn app:app --host 0.0.0.0 --port $PORT
