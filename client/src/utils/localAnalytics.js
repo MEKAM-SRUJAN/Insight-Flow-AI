@@ -443,6 +443,166 @@ export const groupSumBy = (rows, groupCol, valueCol) => {
   }));
 };
 
+const fmt = (val) => {
+  const n = Number(val);
+  return Number.isFinite(n) ? n.toLocaleString(undefined, { maximumFractionDigits: 2 }) : '—';
+};
+
+const pickPrimaryRevenueCol = (numeric) => {
+  const priority = ['revenue', 'sales', 'income', 'profit', 'amount', 'earning', 'turnover', 'gmv', 'total'];
+  for (const key of priority) {
+    const match = numeric.find((c) => c.name.toLowerCase().includes(key));
+    if (match) return match;
+  }
+  return numeric[0] || null;
+};
+
+const findOrderOrVolumeCols = (numeric) =>
+  numeric.filter((c) => /order|qty|count|volume|unit|customer|guest|sale|tiff|meal|breakfast|lunch|dinner|snack/i.test(c.name));
+
+const findCostOrLeakCols = (numeric) =>
+  numeric.filter((c) => /cost|expense|loss|waste|churn|cancel|refund|discount|return/i.test(c.name));
+
+const buildStrategyReply = (dataset, question) => {
+  const numeric = (dataset.columns || []).filter((c) => c.type === 'numeric');
+  const categorical = (dataset.columns || []).filter((c) => c.type === 'categorical');
+  const rows = dataset.sampleRows || [];
+  const correlations = dataset.analysis?.correlations || [];
+
+  const targetCol =
+    numeric.find((c) => question.toLowerCase().includes(c.name.toLowerCase())) ||
+    pickPrimaryRevenueCol(numeric);
+
+  if (!targetCol) {
+    return `### Growth Strategy — ${dataset.name}\n\nNo numeric sales/revenue column was detected. Upload a dataset containing numeric metrics (orders, revenue, or profit) for quantified strategy recommendations.`;
+  }
+
+  const orderCols = findOrderOrVolumeCols(numeric);
+  const leakCols = findCostOrLeakCols(numeric);
+
+  // 1. Half-over-half momentum across the dataset
+  const vals = rows.map((r) => Number(r[targetCol.name])).filter((n) => Number.isFinite(n));
+  let momentumLine = '';
+  let gapLine = '';
+  if (vals.length >= 6) {
+    const half = Math.floor(vals.length / 2);
+    const firstAvg = vals.slice(0, half).reduce((a, b) => a + b, 0) / half;
+    const secondAvg = vals.slice(half).reduce((a, b) => a + b, 0) / (vals.length - half);
+    const pct = firstAvg !== 0 ? ((secondAvg - firstAvg) / Math.abs(firstAvg)) * 100 : 0;
+    momentumLine = `- **Recent Momentum:** \`${targetCol.name}\` moved from **${fmt(firstAvg)}** (first half avg) to **${fmt(secondAvg)}** (second half avg) — **${pct >= 0 ? '+' : ''}${pct.toFixed(1)}%**.`;
+
+    // Upside if below-average rows rise to the current mean
+    const mean = targetCol.mean ?? (vals.reduce((a, b) => a + b, 0) / vals.length);
+    const belowMean = vals.filter((v) => v < mean);
+    if (belowMean.length > 0) {
+      const potentialGain = belowMean.reduce((acc, v) => acc + (mean - v), 0);
+      const liftPct = targetCol.sum ? (potentialGain / targetCol.sum) * 100 : 0;
+      gapLine = `- **Missed Upside Gap:** **${belowMean.length} of ${vals.length}** sampled records fall below the average (**${fmt(mean)}**). Lifting just those weaker periods to your own average adds **+${fmt(potentialGain)}** (**+${liftPct.toFixed(1)}%**).`;
+    }
+  }
+
+  // 2. Compare meal/volume columns (super insightful for hotels, restaurants, multi-product sales!)
+  let comparisonSection = '';
+  if (orderCols.length >= 2) {
+    const rankedCols = [...orderCols]
+      .sort((a, b) => (b.sum ?? 0) - (a.sum ?? 0))
+      .slice(0, 6);
+    const totalVol = rankedCols.reduce((s, c) => s + (c.sum ?? 0), 0) || 1;
+    const weakest = rankedCols[rankedCols.length - 1];
+    const strongest = rankedCols[0];
+
+    const tableRows = rankedCols
+      .map(
+        (c) =>
+          `| **${c.name}** | ${fmt(c.sum)} | ${fmt(c.mean)} | ${fmt(c.min)} – ${fmt(c.max)} | ${(((c.sum ?? 0) / totalVol) * 100).toFixed(1)}% |`
+      )
+      .join('\n');
+
+    comparisonSection = `#### Where You Are Strong vs. Leaving Money on the Table
+| Metric / Stream | Total | Avg / Row | Min – Max | Share |
+| :--- | :--- | :--- | :--- | :--- |
+${tableRows}
+
+> **Biggest Gap:** \`${strongest.name}\` averages **${fmt(strongest.mean)}** while \`${weakest.name}\` averages only **${fmt(weakest.mean)}**. Boosting \`${weakest.name}\` closer to \`${strongest.name}\` is your fastest growth lever.`;
+  }
+
+  // 3. Top vs Bottom category / day-of-week breakdown (preferring true categories over raw dates/IDs)
+  const isDateOrId = (name) => /\b(date|timestamp|created|updated|id|uuid|order_id)\b/i.test(name);
+  const groupableCat =
+    categorical.find((c) => !isDateOrId(c.name) && c.uniqueCount >= 2 && c.uniqueCount <= 14) ||
+    categorical.find((c) => !isDateOrId(c.name) && c.uniqueCount >= 2) ||
+    categorical.find((c) => c.uniqueCount >= 2 && c.uniqueCount <= 14) ||
+    categorical[0];
+  let segmentSection = '';
+  let bestLabel = null;
+  let worstLabel = null;
+  if (groupableCat && groupableCat.uniqueCount <= 20 && rows.length > 0) {
+    const grouped = groupSumBy(rows, groupableCat.name, targetCol.name).sort((a, b) => b.value - a.value);
+    if (grouped.length >= 2) {
+      bestLabel = grouped[0];
+      worstLabel = grouped[grouped.length - 1];
+      const topRows = grouped
+        .slice(0, 6)
+        .map((g, i) => `| ${i + 1} | **${g.label}** | ${fmt(g.value)} |`)
+        .join('\n');
+      segmentSection = `#### Performance by \`${groupableCat.name}\` (for \`${targetCol.name}\`)
+| Rank | ${groupableCat.name} | Total ${targetCol.name} |
+| :--- | :--- | :--- |
+${topRows}
+
+- **Top performer:** **${bestLabel.label}** (${fmt(bestLabel.value)})
+- **Lowest performer:** **${worstLabel.label}** (${fmt(worstLabel.value)}) — prime target for promos, bundles, or staffing/stock optimization.`;
+    }
+  }
+
+  // 4. Cost / leak highlights
+  const leakLine =
+    leakCols.length > 0
+      ? `- **Cost / Leakage Watch:** \`${leakCols[0].name}\` totals **${fmt(leakCols[0].sum)}** (avg **${fmt(leakCols[0].mean)}**, peak **${fmt(leakCols[0].max)}**). Controlling peaks directly lifts net profit.`
+      : '';
+
+  // 5. Key driver correlation
+  const topDriver = correlations.find(
+    (c) => (c.a === targetCol.name || c.b === targetCol.name) && Math.abs(c.value) >= 0.3
+  ) || correlations[0];
+  const driverText = topDriver
+    ? `Focus on **\`${topDriver.a}\` × \`${topDriver.b}\`** (strongest correlation **r = ${topDriver.value > 0 ? '+' : ''}${topDriver.value}**).`
+    : `Track which levers move \`${targetCol.name}\` most week over week.`;
+
+  // 6. Tailored Next-Month Action Plan
+  const nextMonthPlan = [
+    worstLabel
+      ? `**Week 1 — Fix Low Days/Segments (\`${worstLabel.label}\`):** Launch targeted combo offers, loyalty discounts, or peak-hour reminders to lift **${worstLabel.label}** toward **${bestLabel?.label || 'average'}** performance.`
+      : `**Week 1 — Target Below-Average Days:** Review the lowest-performing records (min **${fmt(targetCol.min)}**) to identify stockouts, pricing gaps, or slow periods.`,
+    orderCols.length >= 2
+      ? `**Week 2 — Cross-Sell & Bundle:** Pair your top stream (**${[...orderCols].sort((a, b) => (b.sum ?? 0) - (a.sum ?? 0))[0].name}**) with your lagging stream (**${[...orderCols].sort((a, b) => (a.sum ?? 0) - (b.sum ?? 0))[0].name}**) via combo deals or add-ons.`
+      : `**Week 2 — Increase Average Order Value:** Introduce combos, upsells, or repeat-customer incentives tied to \`${targetCol.name}\`.`,
+    bestLabel
+      ? `**Week 3 — Protect Peak Capacity (\`${bestLabel.label}\`):** Ensure inventory, staff, and prep match peak demand (**max ${fmt(targetCol.max)}**) so you never lose high-intent orders.`
+      : `**Week 3 — Capture Peak Demand:** Prepare stock and operations around your peak level (**max ${fmt(targetCol.max)}**) to avoid missed revenue.`,
+    leakCols.length > 0
+      ? `**Week 4 — Plug Margin Leaks (\`${leakCols[0].name}\`):** Trim peak \`${leakCols[0].name}\` by 10–15% using better demand forecasting, then upload next month's sheet to compare.`
+      : `**Week 4 — Review & Optimize:** ${driverText} Upload next month's data to track lift against the **${fmt(targetCol.mean)}** baseline.`,
+  ];
+
+  return `### Sales Growth & Next-Month Strategy — ${dataset.name}
+
+#### Current Performance Snapshot (\`${targetCol.name}\`)
+- **Total:** **${fmt(targetCol.sum)}** | **Average:** **${fmt(targetCol.mean)}** | **Range:** ${fmt(targetCol.min)} – ${fmt(targetCol.max)}
+${momentumLine}
+${gapLine}
+${leakLine}
+
+${comparisonSection}
+
+${segmentSection}
+
+#### 4-Week Next-Month Strategy
+${nextMonthPlan.map((step, i) => `${i + 1}. ${step}`).join('\n')}
+
+> **Key Revenue Driver:** ${driverText} *(Connect an OpenAI or Gemini API key via Render for deep custom Q&A beyond statistical analysis.)*`;
+};
+
 export const generateLocalAiReply = (dataset, question) => {
   const q = question.toLowerCase();
   const numeric = (dataset.columns || []).filter((c) => c.type === 'numeric');
@@ -450,13 +610,48 @@ export const generateLocalAiReply = (dataset, question) => {
   const rows = dataset.sampleRows || [];
   const correlations = dataset.analysis?.correlations || [];
 
-  // Executive summary
+  // 1. Business Strategy / Sales Improvement / Missed Opportunities / Next-Month Plan
+  const isStrategyQuery =
+    /\b(improve|increase|boost|grow|growth|strategy|plan|next month|earn|earning|more sales|sales|revenue|profit|margin|opportunit|what should i|should i do|what to do|where.*miss|miss.*out|gap|underperform|weak|low|slow|drop|loss|leak|waste|recommend|action|suggest|optimize|fix|better|forecast|trend)\b/i.test(
+      q
+    );
+  const isExplicitDataQuality =
+    /\b(data quality|quality audit|missing value|missing cell|missing data|null|blank|nan|duplicate|completeness|clean data|audit data)\b/i.test(
+      q
+    );
+
+  if (isStrategyQuery && !isExplicitDataQuality) {
+    return buildStrategyReply(dataset, question);
+  }
+
+  // 2. Data quality query (only when explicitly asking about data cleanliness/nulls!)
+  if (isExplicitDataQuality || (q.includes('quality') && !q.includes('service'))) {
+    const withNulls = (dataset.columns || []).filter((c) => c.nullCount > 0);
+    return `### Data Quality Audit — ${dataset.name}
+
+- **Completeness Score:** **${dataset.summary?.qualityScore ?? 100}%**
+- **Missing Cells:** ${dataset.summary?.missingCells ?? 0}
+- **Duplicate Rows:** ${dataset.summary?.duplicateRows ?? 0}
+
+${
+  withNulls.length > 0
+    ? `#### Columns Requiring Cleanup\n${withNulls.map((c) => `- **${c.name}**: ${c.nullCount} missing value(s)`).join('\n')}`
+    : 'All columns are **100% populated** with zero missing values detected.'
+}
+
+#### Recommended Next Steps
+1. Standardize categorical labels before executive reporting.
+2. Check extreme min/max values for potential outliers in numeric fields.
+3. Export a clean report directly from the **Dashboard**.`;
+  }
+
+  // 3. Executive summary
   if (q.includes('summary') || q.includes('overview') || q.includes('executive') || q.includes('insight')) {
     const table = numeric
-      .slice(0, 5)
+      .slice(0, 6)
       .map(
         (c) =>
-          `| **${c.name}** | ${c.sum.toLocaleString()} | ${c.mean.toLocaleString()} | ${c.min.toLocaleString()} | ${c.max.toLocaleString()} |`
+          `| **${c.name}** | ${fmt(c.sum)} | ${fmt(c.mean)} | ${fmt(c.min)} | ${fmt(c.max)} |`
       )
       .join('\n');
 
@@ -476,15 +671,17 @@ ${(dataset.insights || []).map((i) => `- ${i}`).join('\n')}
 ${
   categorical.length > 0 && numeric.length > 0
     ? (() => {
-        const grouped = groupSumBy(rows, categorical[0].name, numeric[0].name).sort((a, b) => b.value - a.value);
+        const groupCat = categorical.find((c) => c.uniqueCount <= 20) || categorical[0];
+        const primaryNum = pickPrimaryRevenueCol(numeric);
+        const grouped = groupSumBy(rows, groupCat.name, primaryNum.name).sort((a, b) => b.value - a.value);
         if (!grouped.length) return '';
-        return `\n> **Top Performer:** **${grouped[0].label}** leads \`${numeric[0].name}\` with **${grouped[0].value.toLocaleString()}**.`;
+        return `\n> **Top Performer:** **${grouped[0].label}** leads \`${primaryNum.name}\` with **${fmt(grouped[0].value)}**.`;
       })()
     : ''
 }`;
   }
 
-  // Correlation query
+  // 4. Correlation query
   if (q.includes('correlat') || q.includes('relation') || q.includes('driver') || q.includes('impact')) {
     if (!correlations.length) {
       return `### Correlation Analysis\n\nNeed at least two numeric columns in **${dataset.name}** to compute correlations.`;
@@ -508,39 +705,21 @@ ${table}
 **Interpretation:** Values close to **+1.0** move together strongly, while values near **-1.0** move inversely (e.g., higher retention correlates with lower churn).`;
   }
 
-  // Data quality query
-  if (q.includes('quality') || q.includes('missing') || q.includes('null') || q.includes('duplicate') || q.includes('clean')) {
-    const withNulls = (dataset.columns || []).filter((c) => c.nullCount > 0);
-    return `### Data Quality Audit — ${dataset.name}
-
-- **Completeness Score:** **${dataset.summary?.qualityScore ?? 100}%**
-- **Missing Cells:** ${dataset.summary?.missingCells ?? 0}
-- **Duplicate Rows:** ${dataset.summary?.duplicateRows ?? 0}
-
-${
-  withNulls.length > 0
-    ? `#### Columns Requiring Cleanup\n${withNulls.map((c) => `- **${c.name}**: ${c.nullCount} missing value(s)`).join('\n')}`
-    : 'All columns are **100% populated** with zero missing values detected.'
-}
-
-#### Recommended Next Steps
-1. Standardize categorical labels before executive reporting.
-2. Check extreme min/max values for potential outliers in numeric fields.
-3. Export a clean report directly from the **Dashboard**.`;
-  }
-
-  // Top/best/segment query
+  // 5. Top/best/segment query
   if (q.includes('top') || q.includes('best') || q.includes('highest') || q.includes('rank') || q.includes('segment') || q.includes('breakdown')) {
     if (categorical.length > 0 && numeric.length > 0) {
-      const targetNum = numeric.find((c) => q.includes(c.name.toLowerCase())) || numeric[0];
-      const targetCat = categorical.find((c) => q.includes(c.name.toLowerCase())) || categorical[0];
+      const targetNum = numeric.find((c) => q.includes(c.name.toLowerCase())) || pickPrimaryRevenueCol(numeric);
+      const targetCat =
+        categorical.find((c) => q.includes(c.name.toLowerCase())) ||
+        categorical.find((c) => c.uniqueCount <= 20) ||
+        categorical[0];
       const grouped = groupSumBy(rows, targetCat.name, targetNum.name).sort((a, b) => b.value - a.value);
       const total = grouped.reduce((s, g) => s + g.value, 0) || 1;
       const rowsMd = grouped
         .slice(0, 6)
         .map(
           (g, idx) =>
-            `| ${idx + 1} | **${g.label}** | ${g.value.toLocaleString()} | ${((g.value / total) * 100).toFixed(1)}% |`
+            `| ${idx + 1} | **${g.label}** | ${fmt(g.value)} | ${((g.value / total) * 100).toFixed(1)}% |`
         )
         .join('\n');
 
@@ -554,34 +733,7 @@ ${rowsMd}
     }
   }
 
-  // Trend / recommendation query
-  if (q.includes('trend') || q.includes('growth') || q.includes('forecast') || q.includes('recommend')) {
-    const primary = numeric[0];
-    if (primary && rows.length >= 4) {
-      const vals = rows.map((r) => Number(r[primary.name])).filter((n) => !Number.isNaN(n));
-      const half = Math.floor(vals.length / 2);
-      const firstHalfAvg = vals.slice(0, half).reduce((a, b) => a + b, 0) / half;
-      const secondHalfAvg = vals.slice(half).reduce((a, b) => a + b, 0) / (vals.length - half);
-      const pct = firstHalfAvg !== 0 ? ((secondHalfAvg - firstHalfAvg) / Math.abs(firstHalfAvg)) * 100 : 0;
-
-      return `### Trend & Actionable Recommendations
-
-Comparing the **first half** vs **second half** of **${dataset.name}**:
-- **${primary.name}** shifted from an average of **${firstHalfAvg.toFixed(1)}** to **${secondHalfAvg.toFixed(1)}** (**${pct >= 0 ? '+' : ''}${pct.toFixed(1)}%**).
-- Range observed: **${primary.min.toLocaleString()}** → **${primary.max.toLocaleString()}**.
-
-#### Strategic Recommendations
-1. **Double down on leading segments** driving above-average \`${primary.name}\`.
-2. **Investigate low-performing records** below the median (**${primary.median.toLocaleString()}**).
-3. ${
-        correlations.length > 0
-          ? `**Monitor \`${correlations[0].a}\` and \`${correlations[0].b}\`** — they exhibit the strongest correlation (**r = ${correlations[0].value}**).`
-          : '**Track recurring KPIs monthly** by uploading updated snapshots.'
-      }`;
-    }
-  }
-
-  // Column-specific match
+  // 6. Column-specific match
   const matchedCol = (dataset.columns || []).find((c) => q.includes(c.name.toLowerCase()));
   if (matchedCol) {
     if (matchedCol.type === 'numeric') {
@@ -589,12 +741,12 @@ Comparing the **first half** vs **second half** of **${dataset.name}**:
 
 | Statistic | Value |
 | :--- | :--- |
-| **Total Sum** | ${matchedCol.sum.toLocaleString()} |
-| **Average (Mean)** | ${matchedCol.mean.toLocaleString()} |
-| **Median** | ${matchedCol.median.toLocaleString()} |
-| **Std. Deviation** | ${(matchedCol.stdDev ?? 0).toLocaleString()} |
-| **Minimum** | ${matchedCol.min.toLocaleString()} |
-| **Maximum** | ${matchedCol.max.toLocaleString()} |
+| **Total Sum** | ${fmt(matchedCol.sum)} |
+| **Average (Mean)** | ${fmt(matchedCol.mean)} |
+| **Median** | ${fmt(matchedCol.median)} |
+| **Std. Deviation** | ${fmt(matchedCol.stdDev ?? 0)} |
+| **Minimum** | ${fmt(matchedCol.min)} |
+| **Maximum** | ${fmt(matchedCol.max)} |
 | **Unique Values** | ${matchedCol.uniqueCount} |
 | **Missing Values** | ${matchedCol.nullCount} |`;
     }
@@ -614,5 +766,5 @@ ${(dataset.insights || []).map((i) => `- ${i}`).join('\n')}
 **Available Metrics:** ${numeric.map((c) => `\`${c.name}\``).join(', ') || 'None'}
 **Available Dimensions:** ${categorical.map((c) => `\`${c.name}\``).join(', ') || 'None'}
 
-> Try asking: *"Give me an executive summary"*, *"What are the strongest correlations?"*, *"Top segments by ${numeric[0]?.name || 'metric'}"*, or *"Audit data quality"*.`;
+> Try asking: *"How can I improve sales next month?"*, *"Give me an executive summary"*, *"What are the strongest correlations?"*, or *"Top segments by ${numeric[0]?.name || 'metric'}"*.`;
 };

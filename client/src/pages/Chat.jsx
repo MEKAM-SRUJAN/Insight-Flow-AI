@@ -23,11 +23,11 @@ const Chat = () => {
 
   const firstNum = activeDataset?.columns?.find((c) => c.type === 'numeric')?.name || 'metric';
   const suggestions = [
+    'How can I improve sales next month?',
     'Give me an executive summary',
     `Top segments by ${firstNum}`,
     'What are the strongest correlations?',
     'Audit data quality and missing values',
-    'Show trend and recommendations',
   ];
 
   useEffect(() => {

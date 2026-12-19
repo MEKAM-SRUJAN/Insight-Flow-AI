@@ -50,7 +50,7 @@ ${rows ? `| Metric | Average | Min | Max | Total |\n| :--- | :--- | :--- | :--- 
 ${(dataset.insights || []).map((i) => `- ${i}`).join('\n')}`;
   }
 
-  if (q.includes('quality') || q.includes('missing') || q.includes('clean') || q.includes('null')) {
+  if (/\b(data quality|quality audit|missing value|missing cell|missing data|null|blank|duplicate|clean data)\b/i.test(q)) {
     const issues = (dataset.columns || []).filter((c) => c.nullCount > 0);
     return `### Data Quality Audit
 
