@@ -229,8 +229,8 @@ const Dashboard = () => {
     },
     {
       label: metricCol ? `Avg ${metricCol.name}` : 'Primary Metric',
-      value: metricCol ? metricCol.mean.toLocaleString() : '—',
-      sub: metricCol ? `Total: ${metricCol.sum.toLocaleString()}` : 'No numeric field',
+      value: metricCol ? (metricCol.mean ?? 0).toLocaleString() : '—',
+      sub: metricCol ? `Total: ${(metricCol.sum ?? 0).toLocaleString()}` : 'No numeric field',
       icon: FiTrendingUp,
       color: 'from-cyan-500 to-blue-600',
     },

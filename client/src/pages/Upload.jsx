@@ -92,7 +92,7 @@ const Upload = () => {
           {uploading ? 'Analyzing your dataset...' : 'Drop your dataset here or click to browse'}
         </h2>
         <p className="text-sm text-slate-500 dark:text-slate-400 mt-1.5">
-          Supports CSV, TSV, and JSON instantly in your browser (Excel supported when Python API is connected).
+          Supports CSV, TSV, JSON, and Excel (.xlsx / .xls) files — parsed automatically with smart delimiter and schema detection.
         </p>
       </motion.div>
 

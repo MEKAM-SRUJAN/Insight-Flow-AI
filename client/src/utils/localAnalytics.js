@@ -1,3 +1,5 @@
+import * as XLSX from 'xlsx';
+
 export const SAMPLE_DATASETS = [
   {
     id: 'sample-saas-growth',
@@ -75,62 +77,194 @@ export const SAMPLE_DATASETS = [
   },
 ];
 
-const parseDelimitedLine = (line, delimiter = ',') => {
-  const result = [];
-  let current = '';
-  let inQuotes = false;
+const normalizeCellValue = (raw) => {
+  if (raw === null || raw === undefined) return '';
+  if (raw instanceof Date) return raw.toISOString().split('T')[0];
+  if (typeof raw === 'number') return Number.isFinite(raw) ? raw : '';
+  if (typeof raw === 'boolean') return String(raw);
+  if (typeof raw === 'object') return JSON.stringify(raw);
 
-  for (let i = 0; i < line.length; i++) {
-    const ch = line[i];
-    if (ch === '"') {
-      if (inQuotes && line[i + 1] === '"') {
-        current += '"';
-        i++;
-      } else {
-        inQuotes = !inQuotes;
+  const str = String(raw).trim();
+  if (str === '') return '';
+
+  // Support accounting negatives like (1,234.50) and currencies/percentages like $1,234.56 or 45%
+  const isParenNeg = /^\([$\u20ac\u00a3\u20b9]?\s*[\d,]+(\.\d+)?\s*%?\)$/.test(str);
+  const cleaned = str.replace(/[()$\u20ac\u00a3\u20b9,%\s]/g, '');
+  if (cleaned !== '' && /^-?\d+(\.\d+)?$/.test(cleaned)) {
+    const num = Number(cleaned);
+    if (Number.isFinite(num)) return isParenNeg ? -Math.abs(num) : num;
+  }
+  return str;
+};
+
+const detectDelimiter = (sampleText, ext) => {
+  if (ext === 'tsv') return '\t';
+  const lines = sampleText.split(/\r?\n/).slice(0, 5).filter((l) => l.trim().length > 0);
+  if (!lines.length) return ',';
+  const candidates = [',', ';', '\t', '|'];
+  let best = ',';
+  let bestScore = -1;
+
+  for (const delim of candidates) {
+    const counts = lines.map((line) => {
+      let inQ = false;
+      let count = 0;
+      for (let i = 0; i < line.length; i++) {
+        if (line[i] === '"') inQ = !inQ;
+        else if (line[i] === delim && !inQ) count++;
       }
-    } else if (ch === delimiter && !inQuotes) {
-      result.push(current.trim());
-      current = '';
-    } else {
-      current += ch;
+      return count;
+    });
+    const avg = counts.reduce((a, b) => a + b, 0) / counts.length;
+    if (avg > bestScore) {
+      bestScore = avg;
+      best = delim;
     }
   }
-  result.push(current.trim());
-  return result;
+  return bestScore > 0 ? best : ',';
+};
+
+// RFC-4180 compliant parser supporting quoted multiline cells and escaped quotes
+const parseDelimitedTable = (text, delimiter = ',') => {
+  const rows = [];
+  let row = [];
+  let field = '';
+  let inQuotes = false;
+
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    const next = text[i + 1];
+
+    if (inQuotes) {
+      if (ch === '"' && next === '"') {
+        field += '"';
+        i++;
+      } else if (ch === '"') {
+        inQuotes = false;
+      } else {
+        field += ch;
+      }
+    } else if (ch === '"' && field.length === 0) {
+      inQuotes = true;
+    } else if (ch === delimiter) {
+      row.push(field);
+      field = '';
+    } else if (ch === '\r' && next === '\n') {
+      row.push(field);
+      if (row.some((cell) => cell.trim() !== '')) rows.push(row);
+      row = [];
+      field = '';
+      i++;
+    } else if (ch === '\n' || ch === '\r') {
+      row.push(field);
+      if (row.some((cell) => cell.trim() !== '')) rows.push(row);
+      row = [];
+      field = '';
+    } else {
+      field += ch;
+    }
+  }
+
+  row.push(field);
+  if (row.some((cell) => cell.trim() !== '')) rows.push(row);
+  return rows;
+};
+
+const normalizeObjectRows = (rawRows) => {
+  if (!Array.isArray(rawRows) || rawRows.length === 0) {
+    throw new Error('The uploaded dataset contains no rows.');
+  }
+  const keySet = new Set();
+  rawRows.slice(0, 200).forEach((r) => {
+    if (r && typeof r === 'object' && !Array.isArray(r)) {
+      Object.keys(r).forEach((k) => keySet.add(k));
+    }
+  });
+  const keys = Array.from(keySet);
+  if (!keys.length) {
+    throw new Error('Could not detect any columns in the uploaded dataset.');
+  }
+  return rawRows
+    .filter((r) => r && typeof r === 'object' && !Array.isArray(r))
+    .map((r) => {
+      const obj = {};
+      keys.forEach((k) => {
+        obj[k] = normalizeCellValue(r[k]);
+      });
+      return obj;
+    });
 };
 
 export const parseUploadedFile = async (file) => {
-  const text = await file.text();
-  const ext = (file.name.split('.').pop() || 'csv').toLowerCase();
+  const ext = (file.name.split('.').pop() || '').toLowerCase();
 
-  if (ext === 'json') {
-    const parsed = JSON.parse(text);
-    const rows = Array.isArray(parsed) ? parsed : [parsed];
-    if (!rows.length) throw new Error('JSON file is empty.');
-    return { rows, ext };
+  if (['xlsx', 'xls', 'ods'].includes(ext)) {
+    const buffer = await file.arrayBuffer();
+    const workbook = XLSX.read(buffer, { type: 'array', cellDates: true });
+    const sheetName = workbook.SheetNames.find((name) => {
+      const ws = workbook.Sheets[name];
+      return ws && XLSX.utils.sheet_to_json(ws, { defval: '' }).length > 0;
+    });
+    if (!sheetName) {
+      throw new Error('The Excel workbook appears to be empty.');
+    }
+    const rawRows = XLSX.utils.sheet_to_json(workbook.Sheets[sheetName], { defval: '' });
+    return { rows: normalizeObjectRows(rawRows), ext };
   }
 
-  const delimiter = ext === 'tsv' ? '\t' : ',';
-  const lines = text.replace(/^\uFEFF/, '').split(/\r?\n/).filter((l) => l.trim().length > 0);
-  if (lines.length < 2) {
+  if (ext === 'json') {
+    const text = await file.text();
+    let parsed;
+    try {
+      parsed = JSON.parse(text.replace(/^\uFEFF/, ''));
+    } catch {
+      throw new Error('Invalid JSON file. Please check the file syntax and try again.');
+    }
+    let rawRows = [];
+    if (Array.isArray(parsed)) {
+      rawRows = parsed;
+    } else if (parsed && typeof parsed === 'object') {
+      const arrayProp = Object.values(parsed).find((v) => Array.isArray(v) && v.length > 0 && typeof v[0] === 'object');
+      rawRows = arrayProp || [parsed];
+    }
+    return { rows: normalizeObjectRows(rawRows), ext };
+  }
+
+  if (!['csv', 'tsv', 'txt', ''].includes(ext)) {
+    throw new Error(`Unsupported file format ".${ext}". Please upload CSV, TSV, JSON, or Excel (.xlsx / .xls).`);
+  }
+
+  const text = (await file.text()).replace(/^\uFEFF/, '');
+  if (!text.trim()) {
+    throw new Error('The uploaded file is empty.');
+  }
+
+  const delimiter = detectDelimiter(text.slice(0, 4096), ext);
+  const matrix = parseDelimitedTable(text, delimiter);
+  if (matrix.length < 2) {
     throw new Error('File must include a header row and at least one data row.');
   }
 
-  const headers = parseDelimitedLine(lines[0], delimiter);
-  const rows = lines.slice(1).map((line) => {
-    const vals = parseDelimitedLine(line, delimiter);
+  const seenHeaders = {};
+  const headers = matrix[0].map((h, i) => {
+    const base = String(h || '').trim() || `Column_${i + 1}`;
+    if (seenHeaders[base]) {
+      seenHeaders[base] += 1;
+      return `${base}_${seenHeaders[base]}`;
+    }
+    seenHeaders[base] = 1;
+    return base;
+  });
+
+  const rows = matrix.slice(1).map((vals) => {
     const row = {};
     headers.forEach((h, i) => {
-      const raw = vals[i] ?? '';
-      const cleanedNum = raw.replace(/[$,%]/g, '');
-      const isNum = cleanedNum !== '' && /^-?\d+(\.\d+)?$/.test(cleanedNum);
-      row[h || `Column_${i + 1}`] = isNum ? Number(cleanedNum) : raw;
+      row[h] = normalizeCellValue(vals[i] ?? '');
     });
     return row;
   });
 
-  return { rows, ext };
+  return { rows, ext: ext || 'csv' };
 };
 
 export const computePearson = (xs, ys) => {
@@ -163,11 +297,12 @@ export const analyzeDatasetRows = (rows, meta = {}) => {
   const seen = new Set();
   let duplicateRows = 0;
 
-  rows.forEach((r) => {
-    const k = JSON.stringify(r);
+  const scanLimit = Math.min(rows.length, 5000);
+  for (let i = 0; i < scanLimit; i++) {
+    const k = JSON.stringify(rows[i]);
     if (seen.has(k)) duplicateRows++;
     else seen.add(k);
-  });
+  }
 
   const columns = colNames.map((name) => {
     const values = rows.map((r) => r[name]);
